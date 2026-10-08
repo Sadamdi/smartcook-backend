@@ -13,9 +13,11 @@
 const https = require('https');
 
 const HOST = 'api.himatif-encoder.com';
-const API_KEY =
-	process.env.SMOKE_API_KEY ||
-	'REDACTED';
+const API_KEY = process.env.SMOKE_API_KEY;
+if (!API_KEY) {
+	console.error('Set SMOKE_API_KEY (a session access token) before running.');
+	process.exit(2);
+}
 
 const cases = [
 	{
