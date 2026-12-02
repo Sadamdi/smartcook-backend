@@ -8,7 +8,7 @@
 # %LOCALAPPDATA%\Temp\sc-ssh).
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$repoTools = Join-Path $PSScriptRoot '..\..	ools\sc-ssh'
+$repoTools = Join-Path $PSScriptRoot '..\..\tools\sc-ssh'
 $sshDir = if ($env:SC_SSH_DIR) { $env:SC_SSH_DIR }
           elseif (Test-Path (Join-Path $repoTools 'sc_ssh.py')) { (Resolve-Path $repoTools).Path }
           else { Join-Path $env:LOCALAPPDATA 'Temp\sc-ssh' }
