@@ -206,29 +206,31 @@ const toRecipeDocShape = (
 	};
 };
 
+const IMAGE_FILL_BUDGET_MS = 2500;
+
 const ensureImagesForRecipes = async (recipes, { maxToFill = 3 } = {}) => {
 	if (!Array.isArray(recipes) || recipes.length === 0) return recipes;
-	let filled = 0;
-	for (const r of recipes) {
-		if (filled >= maxToFill) break;
-		const hasUrl = !!(r && typeof r === 'object' && r.image_url);
-		if (hasUrl) continue;
+	const missing = recipes
+		.filter((r) => r && typeof r === 'object' && !r.image_url && r.title)
+		.slice(0, maxToFill);
+	if (missing.length === 0) return recipes;
 
-		const title = r?.title ? String(r.title) : '';
-		if (!title) continue;
-
-		const url = await searchBestImageUrl(title);
-		if (!url) continue;
-
-		const id = r?._id || r?.id;
-		if (id) {
-			await Recipe.findByIdAndUpdate(id, { image_url: url });
-		}
+	const fill = async (r) => {
+		const url = await searchBestImageUrl(String(r.title));
+		if (!url) return;
 		try {
 			r.image_url = url;
 		} catch (_) {}
-		filled++;
-	}
+		const id = r?._id || r?.id;
+		if (id) {
+			Recipe.findByIdAndUpdate(id, { image_url: url }).catch(() => {});
+		}
+	};
+	// Images are a nice-to-have: never hold the reply back for them.
+	await Promise.race([
+		Promise.allSettled(missing.map(fill)),
+		new Promise((resolve) => setTimeout(resolve, IMAGE_FILL_BUDGET_MS)),
+	]);
 	return recipes;
 };
 
@@ -370,8 +372,10 @@ const searchRecipesForBot = async (user, query) => {
 		let filteredExisting = filterByAllergy(existingAi);
 		let filteredSeed = filterByAllergy(seedMatches);
 
-		await ensureImagesForRecipes(filteredExisting, { maxToFill: 3 });
-		await ensureImagesForRecipes(filteredSeed, { maxToFill: 3 });
+		await Promise.all([
+			ensureImagesForRecipes(filteredExisting, { maxToFill: 3 }),
+			ensureImagesForRecipes(filteredSeed, { maxToFill: 3 }),
+		]);
 
 		let results = [...filteredExisting, ...filteredSeed];
 
@@ -434,34 +438,33 @@ const buildUserContext = async (user, fridgeItems) => {
 		);
 	}
 
-	try {
-		const favorites = await Favorite.find({ user_id: user._id })
+	const [favorites, userRecipes] = await Promise.all([
+		Favorite.find({ user_id: user._id })
 			.populate('recipe_id', 'title')
 			.limit(10)
-			.sort({ created_at: -1 });
-		if (favorites.length > 0) {
-			const favoriteTitles = favorites
-				.map((f) => f.recipe_id?.title)
-				.filter(Boolean);
-			if (favoriteTitles.length > 0) {
-				parts.push(`Resep favorit: ${favoriteTitles.join(', ')}`);
-			}
-		}
-
-		const userRecipes = await Recipe.find({ created_by: user._id })
+			.sort({ created_at: -1 })
+			.catch((error) => {
+				console.error('[Chat] buildUserContext favorites:', error);
+				return [];
+			}),
+		Recipe.find({ created_by: user._id })
 			.select('title')
 			.limit(10)
-			.sort({ created_at: -1 });
-		if (userRecipes.length > 0) {
-			const userRecipeTitles = userRecipes.map((r) => r.title).filter(Boolean);
-			if (userRecipeTitles.length > 0) {
-				parts.push(
-					`Resep yang pernah kamu buat: ${userRecipeTitles.join(', ')}`,
-				);
-			}
-		}
-	} catch (error) {
-		console.error('[Chat] buildUserContext error fetching recipes:', error);
+			.sort({ created_at: -1 })
+			.catch((error) => {
+				console.error('[Chat] buildUserContext recipes:', error);
+				return [];
+			}),
+	]);
+	const favoriteTitles = favorites
+		.map((f) => f.recipe_id?.title)
+		.filter(Boolean);
+	if (favoriteTitles.length > 0) {
+		parts.push(`Resep favorit: ${favoriteTitles.join(', ')}`);
+	}
+	const userRecipeTitles = userRecipes.map((r) => r.title).filter(Boolean);
+	if (userRecipeTitles.length > 0) {
+		parts.push(`Resep yang pernah kamu buat: ${userRecipeTitles.join(', ')}`);
 	}
 
 	if (parts.length === 0) return '';
@@ -578,6 +581,15 @@ const getHistory = async (req, res, next) => {
 	}
 };
 
+const MAX_HISTORY = 200;
+
+const friendlyChatError = (error) => {
+	if (is429Error(error)) {
+		return 'SmartChef sedang ramai. Coba lagi sebentar lagi.';
+	}
+	return 'SmartChef belum bisa menjawab. Coba kirim ulang pesannya.';
+};
+
 const sendMessageStream = async (req, res, next) => {
 	try {
 		const { message } = req.body;
@@ -618,39 +630,47 @@ const sendMessageStream = async (req, res, next) => {
 			}));
 		}
 
+		const send = (payload) => {
+			if (res.writableEnded) return;
+			res.write(`data: ${JSON.stringify(payload)}\n\n`);
+			if (typeof res.flush === 'function') res.flush();
+		};
+
+		const toEmbed = (r) => ({
+			_id: r._id?.toString(),
+			title: r.title,
+			image_url: r.image_url,
+			nutrition_info: r.nutrition_info,
+			prep_time: r.prep_time,
+			cook_time: r.cook_time,
+		});
+
+		// Recipe cards are searched while the model is already answering, so
+		// the first words reach the phone without waiting for the search.
 		const intentResult = detectRecipeSearchIntent(message);
 		let recipeResults = [];
-		if (intentResult.hasIntent && intentResult.query) {
-			recipeResults = await searchRecipesForBot(req.user, intentResult.query);
-			if (recipeResults.length > 0) {
-				const recipesData = recipeResults.map((r) => ({
-					_id: r._id?.toString(),
-					title: r.title,
-					image_url: r.image_url,
-					nutrition_info: r.nutrition_info,
-					prep_time: r.prep_time,
-					cook_time: r.cook_time,
-				}));
-				res.write(
-					`data: ${JSON.stringify({ type: 'recipe_embed', recipes: recipesData })}\n\n`,
-				);
-				if (typeof res.flush === 'function') res.flush();
-
-				const ctx = buildRequestContext(req);
-				logEvent('chat_recipe_search', {
-					...ctx,
-					success: true,
-					statusCode: 200,
-					query: intentResult.query,
-					resultsCount: recipeResults.length,
-					generated: recipeResults.some(
-						(r) =>
-							r.source === 'ai' &&
-							r.created_by?.toString() === req.user._id.toString(),
-					),
-				});
-			}
-		}
+		const recipeTask =
+			intentResult.hasIntent && intentResult.query
+				? searchRecipesForBot(req.user, intentResult.query).then((found) => {
+						recipeResults = found;
+						if (found.length > 0) {
+							send({ type: 'recipe_embed', recipes: found.map(toEmbed) });
+							const ctx = buildRequestContext(req);
+							logEvent('chat_recipe_search', {
+								...ctx,
+								success: true,
+								statusCode: 200,
+								query: intentResult.query,
+								resultsCount: found.length,
+								generated: found.some(
+									(r) =>
+										r.source === 'ai' &&
+										r.created_by?.toString() === req.user._id.toString(),
+								),
+							});
+						}
+					})
+				: Promise.resolve();
 
 		const userContext = await buildUserContext(req.user, fridgeItems);
 		const fullMessage = userContext ? `${message}\n${userContext}` : message;
@@ -663,6 +683,7 @@ const sendMessageStream = async (req, res, next) => {
 		const startIndex = loadApiKeyState();
 		for (let i = 0; i < keys.length; i++) {
 			const keyIndex = (startIndex + i) % keys.length;
+			let wroteText = false;
 			try {
 				setKeyByIndex(keyIndex);
 				const model = getGeminiModel();
@@ -672,8 +693,8 @@ const sendMessageStream = async (req, res, next) => {
 				for await (const chunk of result.stream) {
 					const chunkText = chunk.text?.() ?? '';
 					if (chunkText) {
-						res.write(`data: ${JSON.stringify({ text: chunkText })}\n\n`);
-						if (typeof res.flush === 'function') res.flush();
+						wroteText = true;
+						send({ text: chunkText });
 					}
 				}
 
@@ -686,7 +707,8 @@ const sendMessageStream = async (req, res, next) => {
 					`Error dengan GOOGLE_API_KEY${keyIndex === 0 ? '' : keyIndex} (index ${keyIndex}):`,
 					error.message,
 				);
-				if (is429Error(error) && i < keys.length - 1) {
+				// Retrying after text was sent would show the answer twice.
+				if (!wroteText && is429Error(error) && i < keys.length - 1) {
 					const next = (startIndex + i + 1) % keys.length;
 					console.log(
 						`[429/limit] Mencoba key berikutnya: index ${next} (${i + 2}/${keys.length})...`,
@@ -697,40 +719,32 @@ const sendMessageStream = async (req, res, next) => {
 			}
 		}
 
+		await recipeTask;
+
 		const newUserMsg = {
 			role: 'user',
 			content: message,
 			timestamp: new Date(),
 		};
-		const recipesDataForSave =
-			recipeResults.length > 0
-				? recipeResults.map((r) => ({
-						_id: r._id?.toString(),
-						title: r.title,
-						image_url: r.image_url,
-						nutrition_info: r.nutrition_info,
-						prep_time: r.prep_time,
-						cook_time: r.cook_time,
-					}))
-				: [];
+		const recipesDataForSave = recipeResults.map(toEmbed);
 		const newModelMsg = {
 			role: 'model',
 			content: finalReply,
 			timestamp: new Date(),
 			recipe_embeds: recipesDataForSave,
 		};
-		const allMessages = chatDoc
-			? [...chatDoc.messages, newUserMsg, newModelMsg]
-			: [newUserMsg, newModelMsg];
+		send({ done: true, fullReply: finalReply });
 
 		await ChatHistory.findOneAndUpdate(
 			{ user_id: req.user._id },
-			{ messages: allMessages, updated_at: new Date() },
+			{
+				$push: {
+					messages: { $each: [newUserMsg, newModelMsg], $slice: -MAX_HISTORY },
+				},
+				$set: { updated_at: new Date() },
+			},
 			{ upsert: true },
 		);
-
-		res.write(`data: ${JSON.stringify({ done: true, fullReply: finalReply })}\n\n`);
-		if (typeof res.flush === 'function') res.flush();
 		res.end();
 
 		const ctx = buildRequestContext(req);
@@ -749,7 +763,7 @@ const sendMessageStream = async (req, res, next) => {
 			res.flushHeaders?.();
 		}
 		try {
-			res.write(`data: ${JSON.stringify({ error: error.message })}\n\n`);
+			res.write(`data: ${JSON.stringify({ error: friendlyChatError(error) })}\n\n`);
 			if (typeof res.flush === 'function') res.flush();
 			res.end();
 		} catch (e) {
