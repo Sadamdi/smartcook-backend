@@ -8,7 +8,10 @@
 # %LOCALAPPDATA%\Temp\sc-ssh).
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$sshDir = if ($env:SC_SSH_DIR) { $env:SC_SSH_DIR } else { Join-Path $env:LOCALAPPDATA 'Temp\sc-ssh' }
+$repoTools = Join-Path $PSScriptRoot '..\..	ools\sc-ssh'
+$sshDir = if ($env:SC_SSH_DIR) { $env:SC_SSH_DIR }
+          elseif (Test-Path (Join-Path $repoTools 'sc_ssh.py')) { (Resolve-Path $repoTools).Path }
+          else { Join-Path $env:LOCALAPPDATA 'Temp\sc-ssh' }
 if (-not (Test-Path (Join-Path $sshDir 'sc_ssh.py'))) { throw "Helper Paramiko tidak ada di $sshDir" }
 
 $cmd = New-TemporaryFile
