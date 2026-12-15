@@ -54,18 +54,32 @@ restart_app() {
   fi
 }
 
-# Dependencies are installed with --ignore-scripts: on this 1 GB VPS npm's
-# postinstall child processes died with "spawn ENOMEM" and the failed install
-# had already wiped node_modules. None of our packages needs a build step.
+# Dependencies are installed into a staging folder and swapped in, never in
+# place: on this 1 GB VPS an in-place `npm ci` was killed by ENOMEM after it had
+# already wiped node_modules, which took the API down. --ignore-scripts avoids
+# the postinstall child processes that died with "spawn ENOMEM"; none of our
+# packages needs a build step.
 npm_ci() {
-  (cd "$APP_DIR" && NODE_OPTIONS="--max-old-space-size=384" npm ci --omit=dev --no-audit --no-fund --ignore-scripts --maxsockets=2 >> "$LOG" 2>&1)
+  (cd "$1" && NODE_OPTIONS="--max-old-space-size=384" npm ci --omit=dev --no-audit --no-fund --ignore-scripts --maxsockets=2 >> "$LOG" 2>&1)
 }
 
 install_deps() {
-  npm_ci && return 0
-  log "npm ci failed, retrying once"
-  sleep 5
-  npm_ci
+  local stage="${APP_DIR}.stage" try
+  for try in 1 2; do
+    rm -rf "$stage"; mkdir -p "$stage"
+    cp "$APP_DIR/package.json" "$APP_DIR/package-lock.json" "$stage/" || return 1
+    if npm_ci "$stage"; then
+      rm -rf "$APP_DIR/node_modules.old"
+      [ -d "$APP_DIR/node_modules" ] && mv "$APP_DIR/node_modules" "$APP_DIR/node_modules.old"
+      mv "$stage/node_modules" "$APP_DIR/node_modules" || return 1
+      rm -rf "$stage"
+      return 0
+    fi
+    log "npm ci failed (try $try), node_modules left untouched"
+    sleep 5
+  done
+  rm -rf "$stage"
+  return 1
 }
 
 syntax_ok() {
