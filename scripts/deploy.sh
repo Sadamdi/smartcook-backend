@@ -54,8 +54,20 @@ restart_app() {
   fi
 }
 
+npm_ci() {
+  (cd "$APP_DIR" && NODE_OPTIONS="--max-old-space-size=384" npm ci --omit=dev --no-audit --no-fund >> "$LOG" 2>&1)
+}
+
+# The VPS has 1 GB of RAM, no swap (container) and the live app plus other
+# services use most of it, so npm can be killed with ENOMEM. First try with the
+# app running; if that fails, stop the app, retry with the memory it frees, and
+# let the caller restart it. The cost is a short pause, only when deps change.
 install_deps() {
-  (cd "$APP_DIR" && npm ci --omit=dev --no-audit --no-fund >> "$LOG" 2>&1)
+  npm_ci && return 0
+  log "npm ci failed (probably out of memory); retrying with the app stopped"
+  pm2 stop "$PM2_NAME" >> "$LOG" 2>&1 || true
+  sleep 3
+  npm_ci
 }
 
 syntax_ok() {
