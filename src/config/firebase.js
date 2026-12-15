@@ -1,10 +1,23 @@
-const admin = require('firebase-admin');
+const { initializeApp, getApps, cert } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
 const path = require('path');
 const fs = require('fs');
 
 // Allow either the conventional `serviceAccountKey.json` or the
 // project-specific filename that ships with this repo. The VPS deploy
 // exposes the latter at the backend root.
+// firebase-admin 14 dropped the namespaced API (admin.auth(), admin.apps,
+// admin.credential.cert). This thin object keeps the old call sites working on
+// the modular functions.
+const admin = {
+	get apps() {
+		return getApps();
+	},
+	credential: { cert },
+	initializeApp,
+	getAuth,
+};
+
 const SERVICE_ACCOUNT_FILES = [
 	'serviceAccountKey.json',
 	'smartcook-487714-6f8b1e2a6187.json',

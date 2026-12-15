@@ -55,7 +55,7 @@ const getVerifierAuth = () => {
     if (!projectId) throw notConfigured();
     app = admin.initializeApp({ projectId }, VERIFIER_APP);
   }
-  return app.auth();
+  return admin.getAuth(app);
 };
 
 const getGoogleClientIds = () => {
